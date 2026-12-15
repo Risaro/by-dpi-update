@@ -1,4 +1,6 @@
-# Byedpi-Setup 🚀
+# Byedpi-Setup 🚀 (by-dpi-update)
+
+Обновлённая версия [fatyzzz/Byedpi-Setup](https://github.com/fatyzzz/Byedpi-Setup), актуализированная под текущий ByeDPI (декабрь 2026).
 
 ## Описание проекта
 
@@ -16,8 +18,27 @@
 Просто выполните следующую команду в терминале:
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/fatyzzz/Byedpi-Setup/refs/heads/main/install.sh > install.sh && bash install.sh
+wget -qO- https://raw.githubusercontent.com/Risaro/by-dpi-update/refs/heads/main/install.sh > install.sh && bash install.sh
 ```
+
+Или из клона репозитория (списки берутся локально из `assets/`):
+
+```bash
+git clone https://github.com/Risaro/by-dpi-update && cd by-dpi-update && bash install.sh
+```
+
+## 🆕 Что обновлено (2026-12)
+
+- Пресеты (`assets/settings.txt`) проверены на актуальном ByeDPI из `hufrea/byedpi` (main): флаг `--tls-sni`, удалённый из ByeDPI, заменён на `-n`/`--fake-sni`; исправлены опечатки (`-As n`, `-o1 +s`), убран дубликат, добавлены пресеты с `-Q` (`--fake-tls-mod`).
+- Домены (`assets/domains.txt`): удалены несуществующие узлы googlevideo и голосовые сервера `*.discord.media` (UDP, HTTPS-проверкой не тестируются), добавлены `discord.gg`, `gateway.discord.gg`, `cdn.discordapp.com`, `media.discordapp.net` и др.
+- `link_get.sh`: увеличен таймаут запроса к Google redirector (2 с было мало — актуальный узел googlevideo не определялся).
+- `install.sh`:
+  - установка зависимостей через `sudo` (на Ubuntu у root нет пароля, `su` не работал), поддержка производных дистрибутивов через `ID_LIKE`;
+  - пункт «Поменять порт» не работал (порт хранится в `~/.config/byedpi.conf`) — исправлено;
+  - неудачные домены не попадали в отчёт из‑за неверного разделителя — исправлено;
+  - убрана ловушка `ERR`, из‑за которой любая некритичная ошибка прерывала установку вопросом;
+  - `curl -f`: страница ошибки больше не сохраняется как архив; убран «кэш», который сам себя стирал;
+  - при запуске из клона используются локальные `assets/`; источники можно переопределить через `BYEDPI_SRC` и `BYEDPI_SETUP_REPO`.
 
 ## ℹ️ Информация
 

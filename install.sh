@@ -6,7 +6,11 @@ readonly LOG_FILE="/tmp/${SCRIPT_NAME}.log"
 readonly CONFIG_FILE="$HOME/.config/systemd/user/config.conf"
 readonly BYEDPI_DIR="$HOME/ciadpi"
 readonly TEMP_DIR=$(mktemp -d)
-readonly setup_repo="https://github.com/fatyzzz/Byedpi-Setup/archive/refs/heads/main.zip"
+readonly SETUP_REPO_NAME="by-dpi-update"
+readonly setup_repo="${BYEDPI_SETUP_REPO:-https://github.com/Risaro/${SETUP_REPO_NAME}/archive/refs/heads/main.zip}"
+readonly byedpi_repo="${BYEDPI_SRC:-https://github.com/hufrea/byedpi/archive/refs/heads/main.zip}"
+# Каталог, откуда запущен скрипт (если запущен из клона репозитория — берём assets локально)
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 
 # Цвета для логирования
 readonly COLOR_GREEN='\e[32m'
@@ -22,7 +26,7 @@ log() {
     
     case $color in
         green) echo -e "${COLOR_GREEN}[INFO] $timestamp: $message${COLOR_RESET}" | tee -a "$LOG_FILE" ;;
-        red)   echo -e "${COLOR_RED}[ERROR] $timestamp: $message${COLOR_RESET}" >&2 | tee -a "$LOG_FILE" ;;
+        red)   echo -e "${COLOR_RED}[ERROR] $timestamp: $message${COLOR_RESET}" | tee -a "$LOG_FILE" >&2 ;;
         yellow)echo -e "${COLOR_YELLOW}[WARN] $timestamp: $message${COLOR_RESET}" | tee -a "$LOG_FILE" ;;
         *)     echo "[LOG] $timestamp: $message" | tee -a "$LOG_FILE" ;;
     esac
@@ -51,10 +55,28 @@ safe_mkdir_no_rm() {
         log green "Создана директория: $dir_path"
     fi
 }
+# Выполнение команды от root: sudo, если есть, иначе su
+as_root() {
+    if [[ $EUID -eq 0 ]]; then
+        bash -c "$*"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo bash -c "$*"
+    else
+        log yellow "Требуются права суперпользователя. Введите пароль root:"
+        su -c "$*"
+    fi
+}
+
 detect_distro() {
     if [[ -f /etc/os-release ]]; then
         . /etc/os-release
         DISTRO=$ID
+        # Производные дистрибутивы (Mint, Pop!_OS, Manjaro, EndeavourOS...) — по ID_LIKE
+        case " ${ID_LIKE:-} " in
+            *" arch "*)   [[ $DISTRO != arch ]] && DISTRO=arch ;;
+            *" ubuntu "*) [[ $DISTRO != ubuntu ]] && DISTRO=ubuntu ;;
+            *" debian "*) [[ $DISTRO != debian && $DISTRO != ubuntu ]] && DISTRO=debian ;;
+        esac
     else
         log red "Не могу определить дистрибутив. Проверьте файл /etc/os-release."
         exit 1
@@ -65,16 +87,17 @@ detect_distro() {
 install_arch() {
     local packages=("$@")
     log green "Обнаружен Arch Linux. Устанавливаю пакеты: ${packages[*]}"
-    log yellow "Требуются права суперпользователя. Введите пароль root:"
-    su -c "pacman -S --noconfirm ${packages[*]}"
+    as_root "pacman -S --needed --noconfirm ${packages[*]}" || {
+        log red "Ошибка установки пакетов"
+        exit 1
+    }
 }
 
 # Установка пакетов для Debian
 install_debian() {
     local packages=("$@")
     log green "Обнаружен Debian. Устанавливаю пакеты: ${packages[*]}"
-    log yellow "Требуются права суперпользователя. Введите пароль root:"
-    su -c "apt update && apt install -y ${packages[*]}" || {
+    as_root "apt update && apt install -y ${packages[*]}" || {
         log red "Ошибка установки пакетов"
         exit 1
     }
@@ -85,7 +108,7 @@ install_debian() {
 install_ubuntu() {
     local packages=("$@")
     log green "Обнаружен Ubuntu. Устанавливаю пакеты: ${packages[*]}"
-    su -c "apt update && apt install -y ${packages[*]}" || {
+    as_root "apt update && apt install -y ${packages[*]}" || {
         log red "Ошибка установки пакетов"
         exit 1
     }
@@ -98,11 +121,11 @@ install_other() {
     log yellow "Ваш дистрибутив ($DISTRO) не поддерживается напрямую."
     
     if command -v zypper >/dev/null 2>&1; then
-        su -c "zypper install -y ${packages[*]}"
+        as_root "zypper install -y ${packages[*]}"
     elif command -v dnf >/dev/null 2>&1; then
-        su -c "dnf install -y ${packages[*]}"
+        as_root "dnf install -y ${packages[*]}"
     elif command -v yum >/dev/null 2>&1; then
-        su -c "yum install -y ${packages[*]}"
+        as_root "yum install -y ${packages[*]}"
     else
         log red "Не удалось найти менеджер пакетов. Установите вручную: ${packages[*]}"
         exit 1
@@ -143,41 +166,32 @@ check_dependencies() {
     fi
 }
 
-# Функция безопасной загрузки с кэшированием
+# Загрузка файла (-f: HTTP-ошибка = ошибка загрузки, а не сохранённая страница 404)
 safe_download() {
     local url=$1
     local output=$2
-    local cache_dir="/tmp/cache/byedpi"
 
-    safe_mkdir "$cache_dir"
-
-    local cache_file="$cache_dir/$(basename "$output")"
-
-    if [[ -f "$cache_file" ]]; then
-        log yellow "Используем кэшированную версию: $cache_file"
-        cp "$cache_file" "$output"
-    else
-        log green "Загрузка: $url"
-        if ! curl -L -o "$output" "$url"; then
-            log red "Не удалось загрузить $url"
-            return 1
-        fi
-        cp "$output" "$cache_file"
+    log green "Загрузка: $url"
+    if ! curl -fL --retry 3 --connect-timeout 15 -o "$output" "$url"; then
+        log red "Не удалось загрузить $url"
+        return 1
     fi
 }
 
 # Компиляция и установка ByeDPI
 install_byedpi() {
-    local repo_url="https://github.com/hufrea/byedpi/archive/refs/heads/main.zip"
-    local zip_file="$TEMP_DIR/byedpi-main.zip"
+    local zip_file="$TEMP_DIR/byedpi-src.zip"
 
-    safe_download "$repo_url" "$zip_file"
-    
-    unzip -q "$zip_file" -d "$TEMP_DIR"
-    cd "$TEMP_DIR/byedpi-main" || exit 1
+    safe_download "$byedpi_repo" "$zip_file" || exit 1
+
+    unzip -q -o "$zip_file" -d "$TEMP_DIR/byedpi-src"
+    # Имя папки внутри архива зависит от ветки/тега — берём первую
+    local src_dir
+    src_dir=$(find "$TEMP_DIR/byedpi-src" -mindepth 1 -maxdepth 1 -type d | head -1)
+    cd "$src_dir" || exit 1
 
     log yellow "Компиляция ByeDPI..."
-    if make; then
+    if make -s; then
         safe_mkdir "$BYEDPI_DIR"
         mv ciadpi "$BYEDPI_DIR/ciadpi-core"
         log green "ByeDPI успешно установлен в $BYEDPI_DIR"
@@ -189,12 +203,22 @@ install_byedpi() {
 
 # Загрузка и обработка списков
 fetch_configuration_lists() {
-    local setup_zip="$TEMP_DIR/Byedpi-Setup-main.zip"
+    local assets_dir="$TEMP_DIR/assets"
 
-    safe_download "$setup_repo" "$setup_zip"
-    unzip -q "$setup_zip" -d "$TEMP_DIR"
+    if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/assets/settings.txt" && -f "$SCRIPT_DIR/assets/domains.txt" ]]; then
+        log green "Используем локальные списки из $SCRIPT_DIR/assets"
+        cp -r "$SCRIPT_DIR/assets" "$assets_dir"
+    else
+        local setup_zip="$TEMP_DIR/setup.zip"
+        safe_download "$setup_repo" "$setup_zip" || exit 1
+        unzip -q -o "$setup_zip" -d "$TEMP_DIR/setup"
+        local found
+        found=$(find "$TEMP_DIR/setup" -mindepth 2 -maxdepth 2 -type d -name assets | head -1)
+        [[ -z "$found" ]] && { log red "В архиве нет папки assets"; exit 1; }
+        cp -r "$found" "$assets_dir"
+    fi
 
-    cd "$TEMP_DIR/Byedpi-Setup-main/assets" || exit 1
+    cd "$assets_dir" || exit 1
 
     bash link_get.sh
 
@@ -272,7 +296,7 @@ EOF
     cat > "$HOME/.config/systemd/user/ciadpi.service" <<EOF
 [Unit]
 Description=ByeDPI Proxy Service
-Documentation=https://github.com/fatyzzz/Byedpi-Setup
+Documentation=https://github.com/Risaro/by-dpi-update
 Wants=network-online.target
 After=network-online.target nss-lookup.target
 
@@ -295,8 +319,7 @@ EOF
         return 1
     }
     systemctl --user enable ciadpi 2>/dev/null
-    user_name=$(whoami)
-    loginctl enable-linger $user_name
+    loginctl enable-linger "$(whoami)" 2>/dev/null || log yellow "Не удалось включить linger: служба будет работать только пока вы залогинены"
     log green "Служба добавлена в автозапуск"
     return 0
 }
@@ -335,7 +358,7 @@ EOF
         cat > "$HOME/.config/systemd/user/ciadpitest.service" <<EOF
 [Unit]
 Description=ByeDPI Proxy Service
-Documentation=https://github.com/fatyzzz/Byedpi-Setup
+Documentation=https://github.com/Risaro/by-dpi-update
 Wants=network-online.target
 After=network-online.target nss-lookup.target
 
@@ -413,8 +436,8 @@ EOF
         wait "${pids[@]}" 2>/dev/null || true
 
         # Подсчитываем результаты через один проход по файлам
-        local result success_status link code
-        while IFS=: read -r result domain_num link code; do
+        local result link code
+        while IFS='#' read -r result link code; do
             ((total_count++))
             if [[ "$result" == "success" ]]; then
                 ((success_count++))
@@ -435,8 +458,7 @@ EOF
         fi
         
         log yellow "Удаляем тестовую функцию"
-        rm $HOME/.config/systemd/user/ciadpitest.service
-        rm $HOME/.config/byedpitest.conf
+        rm -f "$HOME/.config/systemd/user/ciadpitest.service" "$HOME/.config/byedpitest.conf"
 
         results+=("$setting#$success_rate#$success_count#$total_count#${#failed_links[@]}")
 
@@ -473,8 +495,9 @@ main() {
 EOF
     # Добавление текста
     echo -e "\e[36m"
-    echo "Byedpi-Setup"
-    echo "github.com/fatyzzz/Byedpi-Setup"
+    echo "Byedpi-Setup (by-dpi-update)"
+    echo "github.com/Risaro/by-dpi-update"
+    echo "Основано на github.com/fatyzzz/Byedpi-Setup"
     echo -e "\e[0m"
     sleep 2
     check_dependencies
@@ -489,7 +512,7 @@ EOF
         log green "Служба оставлена включенной."
     fi
     exit 1
-    ' SIGINT SIGTERM ERR
+    ' SIGINT SIGTERM
 
     local port
     local selector
@@ -534,10 +557,15 @@ EOF
                 # Выключаем службу
                 stop_service
 
-                # Обновляем порты в файле службы
-                sed -i "s/--port [0-9]*/--port $new_port/" "$HOME/.config/systemd/user/ciadpi.service"
+                # Порт хранится в ~/.config/byedpi.conf (SEL_PORT); старые установки — прямо в службе
+                if [[ -f "$HOME/.config/byedpi.conf" ]]; then
+                    sed -i "s/^SEL_PORT=.*/SEL_PORT=\"$new_port\"/" "$HOME/.config/byedpi.conf"
+                else
+                    sed -i "s/--port [0-9]*/--port $new_port/" "$HOME/.config/systemd/user/ciadpi.service"
+                fi
 
                 # Включаем службу с обновленными настройками
+                systemctl --user daemon-reload
                 systemctl --user start ciadpi
             }
 

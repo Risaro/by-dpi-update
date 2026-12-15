@@ -16,7 +16,7 @@ get_cluster_codename() {
     done
 
     for url in "${urls[@]}"; do
-        response=$(curl -s --max-time 2 "$url")
+        response=$(curl -s --max-time 8 "$url")
         if [[ $? -eq 0 ]]; then
             cluster_codename=$(echo "$response" | grep -oP '=>\s*\K(\S+)(?=\s*(?:\(|:))' | tr -d '.: ')
             if [[ -n "$cluster_codename" ]]; then
